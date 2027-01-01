@@ -5,7 +5,9 @@ API for Tuya Local devices.
 import asyncio
 import logging
 from asyncio.exceptions import CancelledError
+from pathlib import Path
 from time import time
+from typing import Any
 
 import tinytuya
 from homeassistant.const import (
@@ -27,6 +29,7 @@ from .const import (
     CONF_PROTOCOL_VERSION,
     DOMAIN,
 )
+from .fast_meter import PROFILES, STOCK, Meter
 from .helpers.config import get_device_id
 from .helpers.device_config import possible_matches
 from .helpers.log import log_json
@@ -79,9 +82,10 @@ class TuyaLocalDevice(object):
         self._name = name
         self._manufacturer = manufacturer
         self._model = model
-        self._children = []
-        self._force_dps = []
-        self._product_ids = []
+        self._children: list[Any] = []
+        self._force_dps: list[int] = []
+        self._product_ids: list[str] = []
+        self._meter: Meter | None = None
         self._running = False
         self._shutdown_listener = None
         self._startup_listener = None
@@ -380,7 +384,27 @@ class TuyaLocalDevice(object):
                     self._last_full_poll = 0  # ensure we start with a full poll
 
                 needs_full_poll = now - self._last_full_poll > self._POLLING_INTERVAL
-                if now - last_cache > self._POLLING_INTERVAL or (
+                fast = STOCK
+                if (
+                    self._meter is not None
+                    and not needs_full_poll
+                    and now - last_cache <= self._POLLING_INTERVAL
+                ):
+                    fast = await self._meter.step(
+                        self._hass.async_add_executor_job,
+                        self._api,
+                        self._api_lock,
+                        self._children,
+                        persist
+                        and self._api_protocol_working
+                        and wifi_api.socket is not None
+                        and not self._api.parent,
+                    )
+                if fast is not STOCK:
+                    poll = fast
+                    if self._meter.sampled:
+                        last_heartbeat = now
+                elif now - last_cache > self._POLLING_INTERVAL or (
                     persist and needs_full_poll
                 ):
                     if (
@@ -871,6 +895,14 @@ def setup_device(hass: HomeAssistant, config: dict):
         manufacturer=config.get(CONF_MANUFACTURER),
         model=config.get(CONF_MODEL),
     )
+    profile = config.get("type")
+    if (
+        profile in PROFILES
+        and not device.dev_cid
+        and not config.get(CONF_POLL_ONLY)
+        and str(config.get(CONF_PROTOCOL_VERSION)) == PROFILES[profile]
+    ):
+        device._meter = Meter(Path(hass.config.path("tuya_local_meter.json")), profile)
     hass.data[DOMAIN][get_device_id(config)] = {
         "device": device,
         "tuyadevice": device._api,
