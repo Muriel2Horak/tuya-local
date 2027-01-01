@@ -1,0 +1,87 @@
+name: Review Tuya Local releases
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+  pull_request:
+    branches: [stable]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-review-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  propose:
+    if: github.repository == 'Muriel2Horak/tuya-local' && github.ref == 'refs/heads/stable' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      pr: ${{ steps.sync.outputs.pr }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I util/sync_fork.py
+
+  verify:
+    needs: propose
+    if: >-
+      always() && !cancelled() && github.repository == 'Muriel2Horak/tuya-local' &&
+      (github.event_name == 'pull_request' || needs.propose.outputs.pr != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Wait for GitHub to prepare the reviewed merge
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.propose.outputs.pr }}
+        run: |
+          for _ in {1..10}; do
+            result=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '.mergeable | tostring')
+            case "$result" in
+              true) exit 0 ;;
+              false) echo "::error::Release conflicts with stable. Resolve it in PR #$PR."; exit 1 ;;
+            esac
+            sleep 3
+          done
+          echo "::error::No merge result for PR #$PR. Rerun this workflow."
+          exit 1
+      - name: Test the merged tree with read-only permissions
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number || needs.propose.outputs.pr }}/merge
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.14"
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: false
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libturbojpeg0
+      - name: Lint, import order, formatting and profile validation
+        run: |
+          uv run ruff check .
+          uv run ruff check --select I .
+          uv run ruff format --check .
+          uv run yamllint custom_components/tuya_local/devices
+      - name: Check fork modules
+        run: |
+          uv run --with mypy mypy --strict --follow-imports=skip custom_components/tuya_local/fast_meter.py util/sync_fork.py
+          uv run --with mypy mypy --follow-imports=skip --ignore-missing-imports custom_components/tuya_local/device.py
+          uv run --with pylint pylint --max-line-length=120 custom_components/tuya_local/fast_meter.py util/sync_fork.py
+      - name: Run HA tests and verify coverage
+        run: uv run pytest -q --cov=custom_components/tuya_local --cov-report=term:skip-covered --cov-fail-under=81
